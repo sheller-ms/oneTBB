@@ -383,6 +383,72 @@ static void CorrectOffset( UINT_PTR trampAddr, const char* pattern, UINT_PTR ope
     }
 }
 
+#if defined(_M_X64)
+/*
+ * A trampoline runs the first bytes of the original function, which can be prologue
+ * instructions that move RSP or push registers. A stack walk (by a debugger or a profiler)
+ * that pauses a thread there needs unwind data for the trampoline; otherwise the trampoline
+ * is taken for a leaf function and the return address is read from the wrong place.
+ *
+ * The trampoline gets a copy of the unwind data of the original function, registered with
+ * RtlAddFunctionTable as the documentation requires for generated code. No unwind codes need to
+ * be selected: in a prolog, the unwinder only undoes the codes whose offset is not past RIP, which
+ * are those of the moved instructions. The copy declares the whole trampoline as prolog, as past
+ * the prolog the unwinder checks whether the code at RIP is an epilog, and the final jmp looks like one.
+ *
+ * Only version 1 unwind data without chained info is copied. The functions replaced with a
+ * trampoline in ucrtbase.dll (_aligned_free, _aligned_msize, _free_base; free and _o_free have no
+ * unwind data, _msize is a jmp) use it, with at most 4 unwind codes (ucrtbase.dll 10.0.28000).
+ * For other unwind data nothing is registered, and stack walks behave as without this support.
+ *
+ * References, in the Microsoft documentation:
+ * - "x64 exception handling", https://learn.microsoft.com/cpp/build/exception-handling-x64:
+ *   "struct UNWIND_INFO" for the layout, and "Unwind procedure" for how the unwinder uses it.
+ * - RtlAddFunctionTable, https://learn.microsoft.com/windows/win32/api/winnt/nf-winnt-rtladdfunctiontable
+ */
+namespace X64Unwind {
+    // UNWIND_INFO; it is documented, but not defined in the Windows SDK headers
+    struct Info {
+        UCHAR versionAndFlags;
+        UCHAR sizeOfProlog;
+        UCHAR countOfCodes;
+        UCHAR frame;
+        USHORT codes[1];
+    };
+    const unsigned MAX_CODES = (MAX_PROBE_SIZE - sizeof(RUNTIME_FUNCTION) - offsetof(Info, codes)) / sizeof(USHORT);
+
+    // Register unwind data for the trampoline that runs `moved` bytes of the function at src
+    inline void RegisterTrampoline(UINT_PTR src, UINT_PTR tramp, size_t moved) {
+        DWORD64 imageBase = 0;
+        const RUNTIME_FUNCTION* func = RtlLookupFunctionEntry(src, &imageBase, nullptr);
+        // Without unwind data, the function is a leaf that doesn't change RSP: nothing to describe.
+        // UNWIND_INFO is DWORD-aligned, so an odd UnwindData is not its address.
+        if (!func || imageBase + func->BeginAddress != src || (func->UnwindData & 1))
+            return;
+        const Info* orig = (const Info*)Addrint2Ptr(imageBase + func->UnwindData);
+        if ((orig->versionAndFlags & 0x7) != 1 || ((orig->versionAndFlags >> 3) & UNW_FLAG_CHAININFO)
+            || orig->countOfCodes > MAX_CODES)
+            return;
+
+        const UINT_PTR slot = memProvider.GetLocation(src);
+        if (!slot)
+            return;
+        RUNTIME_FUNCTION* entry = (RUNTIME_FUNCTION*)Addrint2Ptr(slot);
+        Info* info = (Info*)Addrint2Ptr(slot + sizeof(RUNTIME_FUNCTION));
+        memcpy(info, orig, offsetof(Info, codes) + orig->countOfCodes * sizeof(USHORT));
+        info->versionAndFlags = 1; // no handlers: no exception can be raised in the trampoline
+        info->sizeOfProlog = (UCHAR)(moved + SIZE_OF_RELJUMP);
+
+        // Both the trampoline and its unwind data are within 2 GB of src
+        const UINT_PTR base = slot < tramp ? slot : tramp;
+        entry->BeginAddress = (DWORD)(tramp - base);
+        entry->EndAddress = (DWORD)(tramp + moved + SIZE_OF_RELJUMP - base);
+        entry->UnwindData = (DWORD)(Ptr2Addrint(info) - base);
+        RtlAddFunctionTable(entry, 1, base);
+    }
+} // namespace X64Unwind
+#endif // _M_X64
+
 // Insert jump relative instruction to the input address
 // RETURN: the size of the trampoline or 0 on failure
 static DWORD InsertTrampoline32(void *inpAddr, void *targetAddr, const char* pattern, void** storedAddr)
@@ -418,6 +484,9 @@ static DWORD InsertTrampoline32(void *inpAddr, void *targetAddr, const char* pat
         offset32 -= SIZE_OF_RELJUMP;
         *(UCHAR*)(trampAddr+bytesToMove) = 0xE9;
         memcpy((UCHAR*)(trampAddr+bytesToMove+1), &offset32, sizeof(offset32));
+#if defined(_M_X64)
+        X64Unwind::RegisterTrampoline(srcAddr, trampAddr, bytesToMove);
+#endif
     }
 
     // The following will work correctly even if srcAddr>tgtAddr, as long as
@@ -481,6 +550,9 @@ static DWORD InsertTrampoline64(void *inpAddr, void *targetAddr, const char* pat
         offset32 -= SIZE_OF_RELJUMP;
         *(UCHAR*)(trampAddr+bytesToMove) = 0xE9;
         memcpy((UCHAR*)(trampAddr+bytesToMove+1), &offset32, sizeof(offset32));
+#if defined(_M_X64)
+        X64Unwind::RegisterTrampoline(srcAddr, trampAddr, bytesToMove);
+#endif
     }
 
     // Fill the buffer

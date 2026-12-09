@@ -1577,17 +1577,38 @@ void TestTrampolineMemorySkipsFarBuffer() {
 #endif // _WIN64
 
 #if defined(_M_X64)
-namespace X64Replacement {
-    // A function on an executable page
+namespace X64TrampolineUnwind {
+    enum { PUSH_NONVOL = 0, ALLOC_SMALL = 2, SAVE_NONVOL = 4 }; // unwind operations
+
+    inline USHORT Code(unsigned offset, unsigned op, unsigned info) {
+        return (USHORT)(offset | (op << 8) | (info << 12));
+    }
+
+    // A function on an executable page, with unwind data registered as for generated code
     struct TestFunction {
         UCHAR* page;
+        RUNTIME_FUNCTION* entry = nullptr;
         TestFunction(std::initializer_list<UCHAR> code)
             : page((UCHAR*)VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE)) {
             REQUIRE(page);
             memcpy(page, code.begin(), code.size());
             page[0x80] = 0xC3; // ret: the replacement function
         }
+        void addUnwindData(UCHAR sizeOfProlog, std::initializer_list<USHORT> codes) {
+            X64Unwind::Info* info = (X64Unwind::Info*)(page + 0x110);
+            info->versionAndFlags = 1;
+            info->sizeOfProlog = sizeOfProlog;
+            info->countOfCodes = (UCHAR)codes.size();
+            info->frame = 0;
+            memcpy(info->codes, codes.begin(), codes.size() * sizeof(USHORT));
+            entry = (RUNTIME_FUNCTION*)(page + 0x100);
+            entry->BeginAddress = 0;
+            entry->EndAddress = 0x40;
+            entry->UnwindData = 0x110;
+            REQUIRE(RtlAddFunctionTable(entry, 1, (DWORD64)page));
+        }
         ~TestFunction() {
+            if (entry) RtlDeleteFunctionTable(entry);
             if (page) VirtualFree(page, 0, MEM_RELEASE);
         }
         // Redirect the function and return its trampoline
@@ -1597,15 +1618,78 @@ namespace X64Replacement {
             return Ptr2Addrint(orig);
         }
     };
-} // namespace X64Replacement
+
+    // Unwind a thread paused at pc with the given stack
+    CONTEXT Unwind(UINT_PTR pc, UINT64* stack) {
+        CONTEXT ctx = {};
+        ctx.ContextFlags = CONTEXT_FULL;
+        ctx.Rip = pc;
+        ctx.Rsp = (DWORD64)stack;
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION func = RtlLookupFunctionEntry(pc, &imageBase, nullptr);
+        REQUIRE_MESSAGE(func, "No unwind data for the trampoline");
+        void* handlerData = nullptr;
+        DWORD64 frame = 0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, pc, func, &ctx, &handlerData, &frame, nullptr);
+        return ctx;
+    }
+
+    void TestMovedAllocation() {
+        // sub rsp, 28h; test rcx, rcx; jne
+        TestFunction func({ 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75, 0x00, 0xC3 });
+        func.addUnwindData(4, { Code(4, ALLOC_SMALL, (0x28 - 8) / 8) });
+        const UINT_PTR tramp = func.replace("4883EC284885C975");
+
+        UINT64 stack[8] = { 0x1111, 0, 0, 0, 0, 0x2222 };
+        CONTEXT ctx = Unwind(tramp, stack); // before sub
+        REQUIRE(ctx.Rip == 0x1111);
+        REQUIRE(ctx.Rsp == (DWORD64)(stack + 1));
+        for (unsigned offset : { 4, 7 }) { // after sub, and at the jump back to the function
+            ctx = Unwind(tramp + offset, stack);
+            REQUIRE(ctx.Rip == 0x2222);
+            REQUIRE(ctx.Rsp == (DWORD64)(stack + 6));
+        }
+    }
+
+    void TestPartialPrologue() {
+        // mov [rsp+8], rbx; push rdi; sub rsp, 20h: only the first two are moved.
+        // The unwind codes are those of _aligned_msize in ucrtbase.dll; the operand of
+        // SAVE_NONVOL looks like a code for offset 6 and must be skipped with it.
+        TestFunction func({ 0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83, 0xEC, 0x20, 0xC3 });
+        func.addUnwindData(10, { Code(10, SAVE_NONVOL, 3 /*rbx*/), 0x30 / 8,
+                                 Code(10, ALLOC_SMALL, (0x20 - 8) / 8),
+                                 Code(6, PUSH_NONVOL, 7 /*rdi*/) });
+        const UINT_PTR tramp = func.replace("48895C24085748");
+
+        UINT64 stack[2] = { 0x3333, 0x2222 };
+        CONTEXT ctx = Unwind(tramp + 6, stack);
+        REQUIRE(ctx.Rdi == 0x3333);
+        REQUIRE(ctx.Rip == 0x2222);
+        REQUIRE(ctx.Rsp == (DWORD64)(stack + 2));
+    }
+
+    void TestFunctionWithoutUnwindData() {
+        TestFunction func({ 0x48, 0x83, 0xEC, 0x28, 0x48, 0x85, 0xC9, 0x75, 0x00, 0xC3 });
+        const UINT_PTR tramp = func.replace("4883EC284885C975");
+        DWORD64 imageBase = 0;
+        REQUIRE(RtlLookupFunctionEntry(tramp, &imageBase, nullptr) == nullptr);
+    }
+} // namespace X64TrampolineUnwind
+
+void TestX64TrampolineUnwind() {
+    using namespace X64TrampolineUnwind;
+    TestMovedAllocation();
+    TestPartialPrologue();
+    TestFunctionWithoutUnwindData();
+}
 
 // The moved RIP-relative operand of _o_free in ucrtbase.dll must refer to the same address
 void TestX64RelocatedOperand() {
     const INT32 disp = -0x5ABFA;
     const UCHAR* d = (const UCHAR*)&disp;
     // mov rdx, rcx; lea rcx, [rip + disp]; jmp
-    X64Replacement::TestFunction func({ 0x48, 0x8B, 0xD1, 0x48, 0x8D, 0x0D, d[0], d[1], d[2], d[3],
-                                       0xE9, 0, 0, 0, 0 });
+    X64TrampolineUnwind::TestFunction func({ 0x48, 0x8B, 0xD1, 0x48, 0x8D, 0x0D, d[0], d[1], d[2], d[3],
+                                             0xE9, 0, 0, 0, 0 });
     const UINT_PTR tramp = func.replace("488BD1488D0D#*******E9");
     INT32 movedDisp;
     memcpy(&movedDisp, (void*)(tramp + 6), sizeof(movedDisp));
@@ -2044,6 +2128,11 @@ TEST_CASE("Trampoline memory skips a buffer out of reach") {
 //! \brief \ref error_guessing
 TEST_CASE("x64 trampoline with a RIP-relative operand") {
     TestX64RelocatedOperand();
+}
+
+//! \brief \ref error_guessing
+TEST_CASE("x64 trampoline unwind data") {
+    TestX64TrampolineUnwind();
 }
 #endif
 
