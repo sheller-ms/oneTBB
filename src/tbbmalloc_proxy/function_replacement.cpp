@@ -537,6 +537,72 @@ namespace Arm64 {
     inline bool IsAdr(UINT32 i)        { return (i & 0x1F000000) == 0x10000000; } // ADR/ADRP
     inline bool IsLiteralLoad(UINT32 i) { return (i & 0x3B000000) == 0x18000000; } // LDR/LDRSW/PRFM (literal)
 
+    /*
+     * If the displaced instruction changes SP or LR, a stack walk (by a debugger or a profiler) that
+     * pauses a thread in the trampoline needs unwind data for it; otherwise the trampoline is taken
+     * for a leaf function, and SP or LR are not restored. The trampoline is registered with
+     * RtlAddFunctionTable as a 2-instruction function whose prolog is the displaced instruction.
+     *
+     * The unwind data can't be copied from the original function: on ARM64 the function
+     * length is part of the unwind data, so the copy would claim the trampoline is as long as the
+     * original function and cover the neighboring trampolines. So the displaced instruction is
+     * translated to its unwind code, which is supported for the instructions that start prologs:
+     * - pacibsp, which signs LR in builds with pointer authentication: _aligned_msize in
+     *   ucrtbase.dll 10.0.28000 starts with it. The other functions replaced with a trampoline
+     *   there start with B, CBZ or MOV, which need no unwind data.
+     * - stp x29, x30, [sp, #-n]!, which saves the frame pointer and LR in other builds.
+     * - sub sp, sp, #n (up to 32 KB), which allocates the stack frame.
+     * Other instructions get no unwind data, as before this support: only stack walks paused in
+     * the trampoline are affected, while refusing the instruction would skip the replacement.
+     *
+     * References:
+     * - "ARM64 exception handling", https://learn.microsoft.com/cpp/build/arm64-exception-handling:
+     *   ".xdata records" for the header (IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY_XDATA in winnt.h) and
+     *   "Unwind codes" for the codes, which are not defined in the Windows SDK headers.
+     * - Arm A64 Instruction Set Architecture (DDI 0602), https://developer.arm.com/documentation/ddi0602:
+     *   the encodings of STP, SUB (immediate) and PACIBSP.
+     */
+
+    const UINT32 PACIBSP = 0xD503237F;
+
+    // Unwind codes, named as in the "Unwind codes" table of "ARM64 exception handling"
+    const UCHAR UWC_ALLOC_S     = 0x00; // 000xxxxx: sub sp, sp, #x*16
+    const UCHAR UWC_SAVE_FPLR_X = 0x80; // 10zzzzzz: stp x29, lr, [sp, #-(z+1)*8]!
+    const UCHAR UWC_ALLOC_M     = 0xC0; // 11000xxx'xxxxxxxx: sub sp, sp, #x*16
+    const UCHAR UWC_END         = 0xE4;
+    const UCHAR UWC_PAC_SIGN_LR = 0xFC; // pacibsp
+
+    // Write the unwind code for an instruction that changes SP or LR.
+    // RETURN: the size of the code, or 0 if the instruction has no unwind code here
+    inline unsigned UnwindCode(UINT32 i, UCHAR code[2]) {
+        if (i == PACIBSP) {
+            code[0] = UWC_PAC_SIGN_LR;
+            return 1;
+        }
+        if ((i & 0xFFC07FFF) == 0xA9807BFD) {                  // stp x29, x30, [sp, #-n]!
+            const INT64 size = -SignExtend(i >> 15, 7) * 8;
+            if (size <= 0)
+                return 0;
+            code[0] = (UCHAR)(UWC_SAVE_FPLR_X | (size / 8 - 1));
+            return 1;
+        }
+        if ((i & 0xFF8003FF) == 0xD10003FF) {                  // sub sp, sp, #n
+            const UINT32 size = ((i >> 10) & 0xFFF) << ((i & 0x00400000) ? 12 : 0);
+            const UINT32 x = size / 16;
+            if (size % 16 || x >= 0x800)
+                return 0;
+            if (x < 0x20) {
+                code[0] = (UCHAR)(UWC_ALLOC_S | x);
+                return 1;
+            }
+            code[0] = (UCHAR)(UWC_ALLOC_M | (x >> 8));
+            code[1] = (UCHAR)x;
+            return 2;
+        }
+        return 0;
+    }
+
+
     inline Kind Classify(UINT32 i) {
         if (IsB(i))
             return BRANCH;
@@ -550,6 +616,7 @@ namespace Arm64 {
             return ADDRESS;
         if (IsLiteralLoad(i))
             return UNSUPPORTED;
+
         return PLAIN;
     }
 
@@ -588,6 +655,29 @@ namespace Arm64 {
         return (UINT32*)Addrint2Ptr(loc);
     }
 
+    // Unwind data for a trampoline of two instructions (the displaced one and a branch back),
+    // placed after them in the same slot
+    struct TrampolineUnwind {
+        RUNTIME_FUNCTION entry;
+        UINT32 header;
+        UCHAR codes[4]; // the unwind code of the displaced instruction, then UWC_END
+    };
+
+    inline void RegisterTrampoline(UINT32* code, UINT32 insn) {
+        TrampolineUnwind* data = (TrampolineUnwind*)(code + 2);
+        memset(data->codes, UWC_END, sizeof(data->codes));
+        if (UnwindCode(insn, data->codes) == 0)
+            return; // no stack or LR change, or one without an unwind code here
+        const UINT_PTR base = Ptr2Addrint(code);
+        IMAGE_ARM64_RUNTIME_FUNCTION_ENTRY_XDATA header = {};
+        header.FunctionLength = 2; // instructions
+        header.CodeWords = 1;
+        data->header = header.HeaderData;
+        data->entry.BeginAddress = 0;
+        data->entry.UnwindData = (DWORD)(Ptr2Addrint(&data->header) - base);
+        RtlAddFunctionTable(&data->entry, 1, base);
+    }
+
     // Build a trampoline that runs the instruction displaced from `src` and continues at src + 4
     inline void* MakeTrampoline(UINT_PTR src, UINT32 insn) {
         UINT32* code = GetCodeLocation(src);
@@ -599,6 +689,7 @@ namespace Arm64 {
         case PLAIN:
             code[0] = insn;
             code[1] = Branch(t + 4, src + SIZE_OF_ARM64_INSN);
+            RegisterTrampoline(code, insn);
             break;
         case COND_BRANCH:
             // Taken: jump to the absolute branch at +8. Not taken: continue the function.

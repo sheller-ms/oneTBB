@@ -1766,6 +1766,66 @@ namespace Arm64Replacement {
         }
         FAIL("Cannot allocate a far target");
     }
+
+    // Unwind a thread paused in the trampoline at pc with the given stack
+    CONTEXT Unwind(UINT_PTR pc, UINT64* stack) {
+        CONTEXT ctx = {};
+        ctx.ContextFlags = CONTEXT_FULL;
+        ctx.Pc = pc;
+        ctx.Sp = (DWORD64)stack;
+        ctx.Fp = 0x2929;
+        ctx.Lr = 0x3030;
+        DWORD64 imageBase = 0;
+        PRUNTIME_FUNCTION func = RtlLookupFunctionEntry(pc, &imageBase, nullptr);
+        REQUIRE_MESSAGE(func, "No unwind data for the trampoline");
+        void* handlerData = nullptr;
+        DWORD64 frame = 0;
+        RtlVirtualUnwind(UNW_FLAG_NHANDLER, imageBase, pc, func, &ctx, &handlerData, &frame, nullptr);
+        return ctx;
+    }
+
+    void TestTrampolineUnwind() {
+        CodePage page;
+        REQUIRE(page.code);
+        UINT32* target = page.emit(0, { RET });
+        UINT64 stack[4] = { 0x1111, 0x2222 };
+        const DWORD64 sp = (DWORD64)stack;
+
+        // stp x29, x30, [sp, #-16]!
+        UINT_PTR tramp = (UINT_PTR)Replace(page.emit(16, { 0xA9BF7BFD, RET }), target);
+        CONTEXT ctx = Unwind(tramp, stack); // before the stp
+        REQUIRE(ctx.Sp == sp);
+        REQUIRE(ctx.Pc == 0x3030);
+        ctx = Unwind(tramp + SIZE_OF_ARM64_INSN, stack);
+        REQUIRE(ctx.Sp == sp + 16);
+        REQUIRE(ctx.Fp == 0x1111);
+        REQUIRE(ctx.Pc == 0x2222);
+
+        // sub sp, sp, #n: alloc_s and alloc_m
+        const UINT32 subs[] = { 0xD10103FF /*#0x40*/, 0xD14007FF /*#0x1000*/ };
+        const DWORD64 sizes[] = { 0x40, 0x1000 };
+        for (int i = 0; i < 2; ++i) {
+            tramp = (UINT_PTR)Replace(page.emit(32 + 16 * i, { subs[i], RET }), target);
+            ctx = Unwind(tramp + SIZE_OF_ARM64_INSN, stack);
+            REQUIRE(ctx.Sp == sp + sizes[i]);
+            REQUIRE(ctx.Pc == 0x3030);
+        }
+
+        // pacibsp, the first instruction of _aligned_msize in ucrtbase.dll
+        tramp = (UINT_PTR)Replace(page.emit(64, { Arm64::PACIBSP, RET }), target);
+        ctx = Unwind(tramp + SIZE_OF_ARM64_INSN, stack);
+        REQUIRE(ctx.Sp == sp);
+        REQUIRE(ctx.Pc == 0x3030);
+        // No unwind data for instructions that don't change the stack, or without an unwind code here;
+        // the function is still replaced
+        const UINT32 noUnwindCode[] = { AddX0(1), 0xA9BE53F3 /*stp x19, x20, [sp, #-32]!*/,
+                                        0xD14043FF /*sub sp, sp, #0x10000*/, 0xD503233F /*paciasp*/ };
+        for (int i = 0; i < 4; ++i) {
+            tramp = (UINT_PTR)Replace(page.emit(80 + 16 * i, { noUnwindCode[i], RET }), target);
+            DWORD64 imageBase = 0;
+            REQUIRE(RtlLookupFunctionEntry(tramp + SIZE_OF_ARM64_INSN, &imageBase, nullptr) == nullptr);
+        }
+    }
 } // namespace Arm64Replacement
 
 void TestArm64FunctionReplacement() {
@@ -1777,6 +1837,7 @@ void TestArm64FunctionReplacement() {
     TestBranchEntry();
     TestUnsupportedEntry();
     TestFarTarget();
+    TestTrampolineUnwind();
 }
 #endif // _M_ARM64
 
