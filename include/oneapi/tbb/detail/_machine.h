@@ -95,6 +95,8 @@ inline void machine_pause(int32_t delay) {
     while (delay-- > 0) { _mm_pause(); }
 #elif __ARM_ARCH_7A__ || __aarch64__
     while (delay-- > 0) { __asm__ __volatile__("isb sy" ::: "memory"); }
+#elif defined(_MSC_VER) && defined(_M_ARM64)
+    while (delay-- > 0) { __isb(_ARM64_BARRIER_SY); }
 #else /* Generic */
     (void)delay; // suppress without including _template_helpers.h
     yield();
